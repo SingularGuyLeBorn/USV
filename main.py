@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 主程序入口 - 最终稳定版
-- 默认加载 final_config.yaml
+- 默认加载 env_config.yaml
 - SwanLab 项目更新为 "-Stable" 后缀以区分实验
 """
 import argparse
@@ -98,7 +98,7 @@ def main(args: argparse.Namespace) -> None:
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     # 默认使用最终的、最稳定的配置文件
-    parser.add_argument('--config', type=str, default='./configs/final_config.yaml',
+    parser.add_argument('--config', type=str, default='./configs/env_config.yaml',
                         help="Path to the all-in-one YAML configuration file.")
     cli_args = parser.parse_args()
     main(cli_args)

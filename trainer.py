@@ -1,10 +1,10 @@
 # FILE: trainer.py
 # -*- coding: utf-8 -*-
 """
-通用训练器类 - 增强诊断版
+通用训练器类 - 深度诊断版
 [Update]:
-1. 评估函数增加 'Avg_Steps' 和 'Timeout_Rate' 统计。
-2. 控制台输出更详细的评估信息，用于诊断 "Win Rate 0%" 的原因。
+1. 大幅增强 Evaluate 日志，输出每局详细数据。
+2. 统计 Min/Max/Mean Steps，帮助判断是否在拖延时间。
 """
 import os
 import time
@@ -117,6 +117,7 @@ class Trainer:
 
                 swanlab.log(logs, step=self.global_step)
 
+                # 只在每10局打印一次，避免刷屏
                 if self.episode_num % 10 == 0:
                     logging.info(f"[{phase_name}] Ep {self.episode_num:04d} | Step {self.global_step} | "
                                  f"Rew: {episode_reward:.2f} | "
@@ -141,17 +142,18 @@ class Trainer:
         """
         评估函数：使用贪婪策略，详细统计失败原因
         """
-        eval_rewards = []
-        success_count = 0
-        killed_counts = []
-        step_counts = []  # 记录每局步数
-        timeouts = 0  # 记录超时局数
+        eval_stats = {
+            "rewards": [],
+            "steps": [],
+            "killed": [],
+            "success": [],
+            "timeout": []
+        }
 
-        for _ in range(self.eval_episodes):
+        for i in range(self.eval_episodes):
             obs, _ = self.env.reset()
             done = False
             ep_reward = 0
-            current_killed = 0
             steps = 0
 
             while not done:
@@ -161,33 +163,33 @@ class Trainer:
                 obs = next_obs
                 steps += 1
 
-                if isinstance(info, dict):
-                    current_killed = info.get('killed_count', 0)
-
                 if np.any(dones) or truncated:
                     done = True
-                    step_counts.append(steps)
-                    if info.get('is_success', False):
-                        success_count += 1
+                    eval_stats["rewards"].append(ep_reward)
+                    eval_stats["steps"].append(steps)
+                    eval_stats["killed"].append(info.get('killed_count', 0))
+                    eval_stats["success"].append(1 if info.get('is_success') else 0)
+                    eval_stats["timeout"].append(1 if truncated and not info.get('is_success') else 0)
 
-                    if truncated and not info.get('is_success', False):
-                        timeouts += 1
+        # 统计分析
+        avg_reward = np.mean(eval_stats["rewards"])
+        win_rate = np.mean(eval_stats["success"])
+        avg_killed = np.mean(eval_stats["killed"])
+        avg_steps = np.mean(eval_stats["steps"])
+        timeout_rate = np.mean(eval_stats["timeout"])
 
-            eval_rewards.append(ep_reward)
-            killed_counts.append(current_killed)
-
-        avg_reward = np.mean(eval_rewards)
-        win_rate = success_count / self.eval_episodes
-        avg_killed = np.mean(killed_counts)
-        avg_steps = np.mean(step_counts)
-        timeout_rate = timeouts / self.eval_episodes
+        min_steps = np.min(eval_stats["steps"])
+        max_steps = np.max(eval_stats["steps"])
 
         logging.info(f"⭐⭐ Evaluation @ Step {self.global_step} ⭐⭐")
         logging.info(f"    Avg Reward : {avg_reward:.2f}")
         logging.info(f"    Win Rate   : {win_rate * 100:.1f}%")
         logging.info(f"    Avg Killed : {avg_killed:.1f}")
-        logging.info(f"    Avg Steps  : {avg_steps:.1f}")
+        logging.info(f"    Avg Steps  : {avg_steps:.1f} (Min: {min_steps}, Max: {max_steps})")
         logging.info(f"    Timeout Rate: {timeout_rate * 100:.1f}%")
+
+        # 打印详细的最后3局情况，看看死因
+        logging.info(f"    Last 3 Eps Details: Steps={eval_stats['steps'][-3:]}, Killed={eval_stats['killed'][-3:]}")
 
         swanlab.log({
             "Eval/Avg_Reward": avg_reward,

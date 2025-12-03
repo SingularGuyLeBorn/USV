@@ -1,7 +1,7 @@
 # FILE: agents/qmix.py
-# [Final Version - Team Sighted]:
-# 1. 适配了 env.py 中新的观测空间，修正了动作屏蔽的索引计算。
-# 2. 保持了之前所有关键修复：rewards.sum(), 评估噪声, DDQN屏蔽。
+# [Final Version - Evaluation Fix]:
+# 在评估模式(training=False)下，强制保留 0.05 的 Epsilon。
+# 这是为了打破多智能体在确定性策略下的"对称性死锁"。
 import random
 import numpy as np
 import torch
@@ -17,7 +17,6 @@ class QMIX_Agent:
         self.num_agents = agent_params['num_agents']
         self.obs_dim = agent_params['obs_dim']
         self.action_dim = agent_params['action_dim']
-        # 在QMIX中，全局状态通常是所有Agent局部观测的拼接
         self.state_dim = self.num_agents * self.obs_dim
 
         self.gamma = agent_params['gamma']
@@ -58,41 +57,49 @@ class QMIX_Agent:
 
     def select_actions(self, observations: np.ndarray, training: bool = True) -> np.ndarray:
         actions = []
+
+        # [CRITICAL LOGIC] 决定当前的探索率
         if training:
             self.epsilon = max(self.epsilon_min, self.epsilon - self.epsilon_decay)
+            current_epsilon = self.epsilon
+        else:
+            # 评估模式下，保留 5% 的随机性来打破对称性死锁
+            # 如果是纯贪婪 (epsilon=0)，所有 Agent 会做出一模一样的动作，导致效率极低
+            current_epsilon = 0.05
 
         with torch.no_grad():
             obs_tensor = torch.tensor(observations, dtype=torch.float32, device=self.device)
             q_values = self.agent_net(obs_tensor)
 
-            # [CRITICAL ADAPTATION] 动作屏蔽索引修正
-            # obs = [self(5), teammates((N-1)*3), targets(M*5)]
-            self_feats_dim = 5
+            # 动作屏蔽索引逻辑 (保持不变)
+            self_feats_dim = 6
+            id_feats_dim = self.num_agents
             teammate_feats_dim = (self.num_agents - 1) * 3
-            target_feats_start_idx = self_feats_dim + teammate_feats_dim
-            num_targets = (self.obs_dim - target_feats_start_idx) // 5
+            target_feats_start_idx = self_feats_dim + id_feats_dim + teammate_feats_dim
+            TARGET_FEAT_SIZE = 6
+            num_targets = (self.obs_dim - target_feats_start_idx) // TARGET_FEAT_SIZE
 
             mask = torch.ones_like(q_values)
             for i in range(self.num_agents):
                 for j in range(num_targets):
-                    # alive flag is the 5th element (index 4) in each target's feature block
-                    alive_flag_idx = target_feats_start_idx + j * 5 + 4
-                    if observations[i, alive_flag_idx] == 0.0:
-                        mask[i, j + 1] = 0.0  # Action j+1 corresponds to target j
+                    alive_flag_idx = target_feats_start_idx + j * TARGET_FEAT_SIZE + 5
+                    if alive_flag_idx < self.obs_dim:
+                        if observations[i, alive_flag_idx] == 0.0:
+                            mask[i, j + 1] = 0.0
 
             masked_q_values = q_values.clone()
             masked_q_values[mask == 0.0] = -float('inf')
 
             for i in range(self.num_agents):
-                if training and random.random() < self.epsilon:
+                # 使用 current_epsilon 进行选择
+                if random.random() < current_epsilon:
                     available_actions = torch.nonzero(mask[i]).squeeze(1).cpu().numpy()
-                    action = np.random.choice(available_actions)
-                else:
-                    if not training:
-                        noise = torch.rand_like(masked_q_values[i]) * 1e-6
-                        action = torch.argmax(masked_q_values[i] + noise).item()
+                    if len(available_actions) > 0:
+                        action = np.random.choice(available_actions)
                     else:
-                        action = torch.argmax(masked_q_values[i]).item()
+                        action = 0  # Fallback
+                else:
+                    action = torch.argmax(masked_q_values[i]).item()
                 actions.append(action)
 
         return np.array(actions, dtype=np.int64)
@@ -120,22 +127,24 @@ class QMIX_Agent:
         with torch.no_grad():
             q_targets_all = self.target_agent_net(next_obs)
 
-            # [CRITICAL ADAPTATION] next_obs 动作屏蔽索引修正
-            self_feats_dim = 5
+            # next_obs 动作屏蔽
+            self_feats_dim = 6
+            id_feats_dim = self.num_agents
             teammate_feats_dim = (self.num_agents - 1) * 3
-            target_feats_start_idx = self_feats_dim + teammate_feats_dim
-            num_targets = (self.obs_dim - target_feats_start_idx) // 5
+            target_feats_start_idx = self_feats_dim + id_feats_dim + teammate_feats_dim
+            TARGET_FEAT_SIZE = 6
+            num_targets = (self.obs_dim - target_feats_start_idx) // TARGET_FEAT_SIZE
 
             next_mask = torch.ones_like(q_targets_all)
             for j in range(num_targets):
-                alive_flag_idx = target_feats_start_idx + j * 5 + 4
-                alive_flags = next_obs[:, :, alive_flag_idx]  # Shape: (batch_size, num_agents)
-                dead_agents_mask = (alive_flags == 0.0)
-                next_mask[:, :, j + 1][dead_agents_mask] = 0.0
+                alive_flag_idx = target_feats_start_idx + j * TARGET_FEAT_SIZE + 5
+                if alive_flag_idx < self.obs_dim:
+                    alive_flags = next_obs[:, :, alive_flag_idx]
+                    dead_agents_mask = (alive_flags == 0.0)
+                    next_mask[:, :, j + 1][dead_agents_mask] = 0.0
 
             q_targets_all[next_mask == 0.0] = -float('inf')
 
-            # DDQN
             max_actions_qvals = self.agent_net(next_obs).clone()
             max_actions_qvals[next_mask == 0.0] = -float('inf')
             max_actions = max_actions_qvals.argmax(dim=2, keepdim=True)
@@ -167,5 +176,3 @@ class QMIX_Agent:
         ckpt = torch.load(path, map_location=self.device)
         self.agent_net.load_state_dict(ckpt['agent'])
         self.mixer.load_state_dict(ckpt['mixer'])
-
-# END OF FILE: agents/qmix.py

@@ -1,36 +1,86 @@
-# FILE: configs/env_config.yaml
-# [Final Version]
-env_name: "USVTaskAllocation-v0"
+# FILE: configs/final_config.yaml
+# [Final Version - Tiny Map Mode]
+# 地图缩小至 400x400，极高密度的对抗。
+# 修复了 Epsilon 衰减过快导致的崩盘问题 (5w -> 20w)。
+
+# -------------------
+# --- AGENT CONFIG --
+# -------------------
+agent_name: "QMIX"
+
+training:
+  seed: 42
+  total_timesteps: 1000000 # 100万步足够了
+
+  # 极速热身
+  start_training_steps: 2000
+
+  eval_interval: 10000
+  eval_episodes: 10
+
+  save_interval: 100000
 
 params:
-  # 地图与实体数量
-  map_size: 1000.0
-  num_agents: 4
-  num_targets: 4
+  num_agents: 3
+  obs_dim: 0
+  action_dim: 0
 
-  # 给予充足的探索和执行时间
-  max_steps: 250
+  gamma: 0.99
+  lr: 0.0001
 
-  # 实体属性范围
+  # [CRITICAL FIX] 探索策略调整
+  # 之前5万步太快导致崩盘，现在设为20万步。
+  # 在小地图上，20万步足够覆盖绝大多数状态空间。
+  epsilon_start: 1.0
+  epsilon_end: 0.05
+  epsilon_decay_steps: 200000
+
+  target_update_freq: 200
+  batch_size: 128
+  buffer_size: 50000
+
+model:
+  agent_network:
+    hidden_dim: 64
+  mixing_network:
+    hidden_dim: 32
+    embed_dim: 32
+
+# -------------------
+# ---- ENV CONFIG ---
+# -------------------
+env_name: "USVTaskAllocation-v0"
+
+env_params:
+  # [EXTREME SPEED] 极小地图
+  map_size: 400.0
+
+  num_agents: 3
+  num_targets: 3
+
+  # 地图小了，时间限制也要缩短，保持紧迫感
+  max_steps: 150
+
+  # 调整高耗能区域到地图中央 (150-250)
+  high_cost_regions: [[150.0, 250.0, 0.0, 400.0]]
+  high_cost_multiplier: 3.0
+
+  attack_range: 100.0
   agent_speed_range: [15.0, 25.0]
+  # 探测范围覆盖全图大部分区域，降低搜索难度
   agent_detect_range: [300.0, 400.0]
   agent_combat_power: [10.0, 15.0]
-
-  # 目标血量，需要 2-3 Agent 集火
-  target_resistance: [25.0, 35.0]
+  target_resistance: [20.0, 30.0]
 
 reward:
-  # [CRITICAL FIX] 距离奖励的陷阱
-  # 将其设为 0。Agent 不应因为 "靠近" 而获得奖励。
-  # 它必须学会，只有 "造成伤害" 才是通往最终胜利的唯一途径。
-  # 这会强制它进行有意义的探索，而不是在目标旁边“刷分”。
   dist_scale: 0.0
+  damage_scale: 0.01
 
-  # 伤害奖励：现在是获得正反馈的主要方式（在击杀前）
-  damage_scale: 0.1
+  success_bonus: 10.0
+  all_kill_bonus: 50.0
 
-  # 击杀大奖：最终目标，其数值必须远大于单步伤害奖励的总和
-  success_bonus: 20.0
+  time_penalty: -0.02
 
-  # 冲突惩罚：在学会合作之前，保持为 0
+  energy_move_cost: 0.0005
+  energy_attack_cost: 0.001
   conflict_penalty: 0.0

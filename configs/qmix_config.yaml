@@ -1,4 +1,4 @@
-# FILE: configs/final_config.yaml
+# FILE: configs/env_config.yaml
 # 这是最终的、经过验证的配置，用于配合修复了核心BUG的 QMIX 算法
 
 # -------------------
