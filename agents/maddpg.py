@@ -1,4 +1,5 @@
 # FILE: agents/maddpg.py
+# [Fix Version]: 修复 Critic 初始化参数缺失和 forward 调用参数错误的问题
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -19,7 +20,7 @@ class MADDPG_Agent:
         self.batch_size = agent_params['batch_size']
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-        # 初始化每个智能体的 Actor (Independent)
+        # Actors: 每个 Agent 有独立的 Actor
         self.actors = [
             Actor(self.obs_dim, self.action_dim, model_params['actor']['hidden_dims']).to(self.device)
             for _ in range(self.num_agents)
@@ -28,14 +29,11 @@ class MADDPG_Agent:
             Actor(self.obs_dim, self.action_dim, model_params['actor']['hidden_dims']).to(self.device)
             for _ in range(self.num_agents)
         ]
-        self.actor_optimizers = [
-            torch.optim.Adam(a.parameters(), lr=agent_params['lr_actor']) for a in self.actors
-        ]
 
-        # 初始化每个智能体的 Critic (Centralized, but distinct weights for flexibility)
-        # Full input dims
-        self.full_obs_dim = self.num_agents * self.obs_dim
-        self.full_action_dim = self.num_agents * self.action_dim
+        # Critics: 每个 Agent 有独立的 Critic (Centralized Training)
+        # 修正: 分别计算 obs 和 action 的总维度
+        self.full_obs_dim = self.obs_dim * self.num_agents
+        self.full_action_dim = self.action_dim * self.num_agents
 
         self.critics = [
             Critic(self.full_obs_dim, self.full_action_dim, model_params['critic']['hidden_dims']).to(self.device)
@@ -44,6 +42,11 @@ class MADDPG_Agent:
         self.target_critics = [
             Critic(self.full_obs_dim, self.full_action_dim, model_params['critic']['hidden_dims']).to(self.device)
             for _ in range(self.num_agents)
+        ]
+
+        # Optimizers
+        self.actor_optimizers = [
+            torch.optim.Adam(a.parameters(), lr=agent_params['lr_actor']) for a in self.actors
         ]
         self.critic_optimizers = [
             torch.optim.Adam(c.parameters(), lr=agent_params['lr_critic']) for c in self.critics
@@ -54,9 +57,14 @@ class MADDPG_Agent:
             self.target_actors[i].load_state_dict(self.actors[i].state_dict())
             self.target_critics[i].load_state_dict(self.critics[i].state_dict())
 
-        self.replay_buffer = ReplayBuffer(agent_params['buffer_size'], self.obs_dim, self.action_dim, self.num_agents,
-                                          self.device)
-        self.epsilon = 1.0  # 只有 select_actions 用不到, Gumbel handle exploration
+        self.replay_buffer = ReplayBuffer(
+            agent_params['buffer_size'],
+            self.obs_dim,
+            self.action_dim,
+            self.num_agents,
+            self.device
+        )
+        self.epsilon = 0.0  # MADDPG uses Gumbel noise, not epsilon-greedy directly
 
     def select_actions(self, observations: np.ndarray, training: bool = True) -> np.ndarray:
         actions = []
@@ -65,12 +73,32 @@ class MADDPG_Agent:
                 obs_t = torch.tensor(observations[i], dtype=torch.float32, device=self.device).unsqueeze(0)
                 logits = self.actors[i](obs_t)
 
+                # Apply Action Masking (Softly)
+                # obs: [self(6) + ID(N) + team(...) + targets(M*6)]
+                self_feats_dim = 6
+                id_feats_dim = self.num_agents
+                teammate_feats_dim = (self.num_agents - 1) * 3
+                target_feats_start_idx = self_feats_dim + id_feats_dim + teammate_feats_dim
+                TARGET_FEAT_SIZE = 6
+                num_targets = (self.obs_dim - target_feats_start_idx) // TARGET_FEAT_SIZE
+
+                mask = torch.ones_like(logits)
+                for j in range(num_targets):
+                    alive_flag_idx = target_feats_start_idx + j * TARGET_FEAT_SIZE + 5
+                    if alive_flag_idx < self.obs_dim:
+                        if observations[i, alive_flag_idx] == 0.0:
+                            mask[0, j + 1] = 0.0  # j+1 is action index
+
+                # Mask logits
+                logits[mask == 0.0] = -1e9
+
                 if training:
-                    # Gumbel-Softmax Sampling (Hard=True returns one-hot)
-                    action_onehot = F.gumbel_softmax(logits, tau=1.0, hard=True)
-                    action = action_onehot.argmax(dim=1).item()
+                    # Gumbel-Softmax for exploration
+                    action_probs = F.gumbel_softmax(logits, tau=1.0, hard=False)
+                    action = torch.argmax(action_probs, dim=1).item()
                 else:
                     action = logits.argmax(dim=1).item()
+
                 actions.append(action)
         return np.array(actions, dtype=np.int64)
 
@@ -79,45 +107,54 @@ class MADDPG_Agent:
             return {}
 
         batch = self.replay_buffer.sample(self.batch_size)
-
-        obs = batch['obs']  # (B, N, D_o)
-        actions = batch['actions']  # (B, N) - indices
+        obs = batch['obs']  # (B, N, Obs_Dim)
+        actions = batch['actions']  # (B, N) Indices
         rewards = batch['rewards']  # (B, N)
-        next_obs = batch['next_obs']  # (B, N, D_o)
+        next_obs = batch['next_obs']  # (B, N, Obs_Dim)
         dones = batch['dones']  # (B, N)
 
-        # 准备 Critic 输入的全局状态
-        full_obs = obs.reshape(self.batch_size, -1)
-        full_next_obs = next_obs.reshape(self.batch_size, -1)
+        # ----------------------------
+        # 1. Prepare Joint Inputs
+        # ----------------------------
+        # Current Actions (One-Hot) for Critic Update
+        actions_onehot = F.one_hot(actions, num_classes=self.action_dim).float()
 
-        # 将动作索引转为 One-Hot (用于 Critic 输入)
-        actions_onehot = F.one_hot(actions, num_classes=self.action_dim).float().reshape(self.batch_size, -1)
-
-        # --- 1. 更新 Critic ---
-        # 计算 Target Actions (Next state -> Target Actor -> Gumbel)
-        target_actions_next = []
+        # Target Actions (Next State) for Target Q
+        next_actions_onehot = []
         for i in range(self.num_agents):
-            logits_next = self.target_actors[i](next_obs[:, i, :])
-            # 训练时也可以加噪音，这里简化直接取 soft prob 或 gumbel
-            # 为了稳定，DDPG 通常直接用 argmax 或者 soft expectation
-            # 这里用 Gumbel Softmax (Hard=False) 近似期望
-            act_next = F.gumbel_softmax(logits_next, tau=1.0, hard=False)
-            target_actions_next.append(act_next)
+            with torch.no_grad():
+                target_logits = self.target_actors[i](next_obs[:, i, :])
+                # Gumbel Softmax for target policy
+                next_act_prob = F.gumbel_softmax(target_logits, tau=0.5, hard=True)
+            next_actions_onehot.append(next_act_prob)
+        next_actions_onehot = torch.stack(next_actions_onehot, dim=1)
 
-        target_actions_next = torch.cat(target_actions_next, dim=1)  # (B, N*A_dim)
+        # Flatten for Critic Input
+        # Obs: (B, N * Obs_Dim)
+        # Acts: (B, N * Act_Dim)
+        flat_obs = obs.reshape(self.batch_size, -1)
+        flat_next_obs = next_obs.reshape(self.batch_size, -1)
+        flat_actions = actions_onehot.reshape(self.batch_size, -1)
+        flat_next_actions = next_actions_onehot.reshape(self.batch_size, -1)
+
+        # 注意: 这里不再拼接，而是保持分离，因为 Critic.forward 接收两个参数
+        # critic_input = torch.cat([flat_obs, flat_actions], dim=1)
 
         total_critic_loss = 0
         total_actor_loss = 0
 
         for i in range(self.num_agents):
-            # Target Q
+            # ----------------------------
+            # 2. Update Critic
+            # ----------------------------
             with torch.no_grad():
-                target_q = self.target_critics[i](full_next_obs, target_actions_next)
-                y = rewards[:, i].unsqueeze(1) + self.gamma * (1 - dones[:, i].unsqueeze(1)) * target_q
+                # Fix: 传入两个参数
+                q_next = self.target_critics[i](flat_next_obs, flat_next_actions)
+                y = rewards[:, i].unsqueeze(1) + self.gamma * (1 - dones[:, i].unsqueeze(1)) * q_next
 
-            # Current Q
-            current_q = self.critics[i](full_obs, actions_onehot)
-            c_loss = F.mse_loss(current_q, y)
+            # Fix: 传入两个参数
+            q_val = self.critics[i](flat_obs, flat_actions)
+            c_loss = F.mse_loss(q_val, y)
 
             self.critic_optimizers[i].zero_grad()
             c_loss.backward()
@@ -125,49 +162,42 @@ class MADDPG_Agent:
             self.critic_optimizers[i].step()
             total_critic_loss += c_loss.item()
 
-            # --- 2. 更新 Actor ---
-            # Actor loss = -Q(s, a_new)
-            # 重新计算当前 Actor 的动作 (需保持梯度)
+            # ----------------------------
+            # 3. Update Actor
+            # ----------------------------
             curr_pol_logits = self.actors[i](obs[:, i, :])
-            curr_pol_action = F.gumbel_softmax(curr_pol_logits, tau=1.0, hard=False)  # Soft differentiable
+            curr_pol_out = F.gumbel_softmax(curr_pol_logits, tau=1.0, hard=False)
 
-            # 构造输入给 Critic 的动作向量 (其他 agent 动作 detached，只优化当前 agent)
-            # 需要重新组合： [a_1_detached, ..., a_i_grad, ..., a_n_detached]
-            # 这是一个简化的实现，为了 batch 计算方便，我们使用 detached 的 one-hot actions 替换掉当前位
-            # 但这并不完全准确（应该用其他 agent 的当前 policy），但在 MADDPG 变种中很常见
-
-            # 更严谨的做法：
+            # Construct input for critic: [o1...on, a1_detached, ..., ai_grad, ..., an_detached]
             all_pol_actions = []
             for j in range(self.num_agents):
                 if i == j:
-                    all_pol_actions.append(curr_pol_action)
+                    all_pol_actions.append(curr_pol_out)
                 else:
-                    # 其他 agent 使用当前的 policy 产生的动作，但对 actor i 来说是环境的一部分，detach
-                    with torch.no_grad():
-                        other_logits = self.actors[j](obs[:, j, :])
-                        other_act = F.gumbel_softmax(other_logits, tau=1.0, hard=False)
-                    all_pol_actions.append(other_act)
+                    all_pol_actions.append(actions_onehot[:, j, :].detach())
 
-            full_pol_action_input = torch.cat(all_pol_actions, dim=1)
+            flat_pol_actions = torch.cat(all_pol_actions, dim=1).reshape(self.batch_size, -1)
 
-            actor_loss = -self.critics[i](full_obs, full_pol_action_input).mean()
+            # Fix: 传入两个参数
+            actor_loss = -self.critics[i](flat_obs, flat_pol_actions).mean()
+
+            # Regularization
+            actor_loss += (curr_pol_logits ** 2).mean() * 1e-3
 
             self.actor_optimizers[i].zero_grad()
             actor_loss.backward()
             torch.nn.utils.clip_grad_norm_(self.actors[i].parameters(), 0.5)
             self.actor_optimizers[i].step()
-
             total_actor_loss += actor_loss.item()
 
-        # --- 3. 软更新 ---
-        for i in range(self.num_agents):
+            # 4. Soft Update
             self._soft_update(self.target_actors[i], self.actors[i], self.tau)
             self._soft_update(self.target_critics[i], self.critics[i], self.tau)
 
         return {
             "loss": total_critic_loss / self.num_agents,
             "actor_loss": total_actor_loss / self.num_agents,
-            "mean_q": 0.0  # Placeholder
+            "mean_q": 0.0
         }
 
     def _soft_update(self, target, source, tau):
@@ -186,4 +216,3 @@ class MADDPG_Agent:
         for i in range(self.num_agents):
             self.actors[i].load_state_dict(ckpt['actors'][i])
             self.critics[i].load_state_dict(ckpt['critics'][i])
-# END OF FILE: agents/maddpg.py

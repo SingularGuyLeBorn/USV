@@ -1,7 +1,7 @@
 # FILE: configs/final_config.yaml
-# [Final Version - Tiny Map Mode]
-# 地图缩小至 400x400，极高密度的对抗。
-# 修复了 Epsilon 衰减过快导致的崩盘问题 (5w -> 20w)。
+# [Final Configuration - Difficulty Scalar]
+# 当前默认配置: Level 1 (极速验证模式)
+# 请参照注释中的 [Level 2] / [Level 3] 标签调整参数以升级难度。
 
 # -------------------
 # --- AGENT CONFIG --
@@ -10,17 +10,21 @@ agent_name: "QMIX"
 
 training:
   seed: 42
-  total_timesteps: 1000000 # 100万步足够了
+  # [Level 1]: 1M (100万)
+  # [Level 2]: 2M
+  # [Level 3]: 5M (大地图需要更多样本)
+  total_timesteps: 5000000
 
-  # 极速热身
   start_training_steps: 2000
 
+  # 评估频率：每1万步看一次
   eval_interval: 10000
   eval_episodes: 10
 
   save_interval: 100000
 
 params:
+  # 下面三个参数会被 main.py 根据 env_params 自动覆盖，这里仅作占位
   num_agents: 3
   obs_dim: 0
   action_dim: 0
@@ -28,12 +32,15 @@ params:
   gamma: 0.99
   lr: 0.0001
 
-  # [CRITICAL FIX] 探索策略调整
-  # 之前5万步太快导致崩盘，现在设为20万步。
-  # 在小地图上，20万步足够覆盖绝大多数状态空间。
+  # [Exploration Strategy]
   epsilon_start: 1.0
   epsilon_end: 0.05
-  epsilon_decay_steps: 200000
+
+  # 探索衰减步数 (越难的任务需要越久的探索)
+  # [Level 1]: 200000 (20万)
+  # [Level 2]: 500000 (50万)
+  # [Level 3]: 1000000 (100万)
+  epsilon_decay_steps: 1000000
 
   target_update_freq: 200
   batch_size: 128
@@ -52,22 +59,35 @@ model:
 env_name: "USVTaskAllocation-v0"
 
 env_params:
-  # [EXTREME SPEED] 极小地图
-  map_size: 400.0
+  # 地图大小
+  # [Level 1]: 400.0
+  # [Level 2]: 600.0
+  # [Level 3]: 1000.0 (标准大图)
+  map_size: 1000.0
 
-  num_agents: 3
-  num_targets: 3
+  # 智能体与目标数量 (N v N)
+  # [Level 1]: 3
+  # [Level 2]: 4
+  # [Level 3]: 6
+  num_agents: 6
+  num_targets: 6
 
-  # 地图小了，时间限制也要缩短，保持紧迫感
-  max_steps: 150
+  # 最大时间步 (跑图时间)
+  # [Level 1]: 150
+  # [Level 2]: 300
+  # [Level 3]: 600
+  max_steps: 600
 
-  # 调整高耗能区域到地图中央 (150-250)
-  high_cost_regions: [[150.0, 250.0, 0.0, 400.0]]
+  # 高能耗区域 (需随地图大小调整)
+  # [Level 1]: [[150.0, 250.0, 0.0, 400.0]]
+  # [Level 2]: [[200.0, 400.0, 0.0, 600.0]]
+  # [Level 3]: [[300.0, 700.0, 0.0, 1000.0]]
+  high_cost_regions: [[300.0, 700.0, 0.0, 1000.0]]
   high_cost_multiplier: 3.0
 
   attack_range: 100.0
+
   agent_speed_range: [15.0, 25.0]
-  # 探测范围覆盖全图大部分区域，降低搜索难度
   agent_detect_range: [300.0, 400.0]
   agent_combat_power: [10.0, 15.0]
   target_resistance: [20.0, 30.0]
@@ -76,9 +96,11 @@ reward:
   dist_scale: 0.0
   damage_scale: 0.01
 
+  # 击杀与全歼奖励 (难度越高，全歼奖励应该越大以引导策略)
   success_bonus: 10.0
   all_kill_bonus: 50.0
 
+  # 时间惩罚 (迫使快速完成)
   time_penalty: -0.02
 
   energy_move_cost: 0.0005

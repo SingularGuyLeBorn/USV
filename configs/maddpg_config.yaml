@@ -1,33 +1,75 @@
 # FILE: configs/maddpg_config.yaml
-# ===================================================================
-# MADDPG 算法配置文件
-# ===================================================================
+# [Level 1 Configuration for MADDPG]
+# 继承自 QMIX 的成功环境参数，适配 MADDPG 的算法参数。
 
+# -------------------
+# --- AGENT CONFIG --
+# -------------------
 agent_name: "MADDPG"
+
+training:
+  seed: 42
+  total_timesteps: 1000000
+  start_training_steps: 2000
+  eval_interval: 10000
+  eval_episodes: 10
+  save_interval: 100000
+
 params:
-  num_agents: 6
-  obs_dim: 22
-  action_dim: 5
+  # 环境参数占位
+  num_agents: 3
+  obs_dim: 0
+  action_dim: 0
 
-  gamma: 0.95
-  lr_actor: 0.0001
+  gamma: 0.95 # DDPG usually prefers slightly lower gamma for stability
+  tau: 0.01   # Soft update rate
+
+  # MADDPG 需要两个学习率
+  lr_actor: 0.001
   lr_critic: 0.001
-  tau: 0.01            # 软更新系数
 
-  buffer_size: 500000
-  batch_size: 256
+  # Gumbel Softmax 不需要 epsilon，但为了兼容代码逻辑保留字段
+  epsilon_start: 0.0
+  epsilon_end: 0.0
+  epsilon_decay_steps: 1
 
-  gumbel_softmax: true # 针对离散动作
+  batch_size: 128 # 增大 Batch Size 有助于 MADDPG 稳定
+  buffer_size: 50000
 
 model:
   actor:
-    hidden_dims: [128, 64]
+    hidden_dims: [64, 64]
   critic:
-    hidden_dims: [256, 128]
+    hidden_dims: [128, 64]
 
-training:
-  total_timesteps: 2000000
-  log_interval: 1000
-  eval_interval: 5000
-  save_interval: 50000
-# END OF FILE: configs/maddpg_config.yaml
+# -------------------
+# ---- ENV CONFIG ---
+# -------------------
+# 直接复用 QMIX 成功的 Level 1 环境配置
+env_name: "USVTaskAllocation-v0"
+
+env_params:
+  map_size: 400.0
+  num_agents: 3
+  num_targets: 3
+  max_steps: 150
+
+  high_cost_regions: [[150.0, 250.0, 0.0, 400.0]]
+  high_cost_multiplier: 3.0
+
+  attack_range: 100.0
+  agent_speed_range: [15.0, 25.0]
+  agent_detect_range: [300.0, 400.0]
+  agent_combat_power: [10.0, 15.0]
+  target_resistance: [20.0, 30.0]
+
+reward:
+  # 使用与 QMIX 相同的奖励函数，确保对比公平
+  dist_scale: 0.0
+  damage_scale: 0.01
+  success_bonus: 10.0
+  all_kill_bonus: 50.0
+  time_penalty: -0.02
+  energy_move_cost: 0.0005
+  energy_attack_cost: 0.001
+  conflict_penalty: 0.0
