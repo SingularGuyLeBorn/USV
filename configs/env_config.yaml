@@ -1,0 +1,36 @@
+# FILE: configs/env_config.yaml
+# [Final Version]
+env_name: "USVTaskAllocation-v0"
+
+params:
+  # 地图与实体数量
+  map_size: 1000.0
+  num_agents: 4
+  num_targets: 4
+
+  # 给予充足的探索和执行时间
+  max_steps: 250
+
+  # 实体属性范围
+  agent_speed_range: [15.0, 25.0]
+  agent_detect_range: [300.0, 400.0]
+  agent_combat_power: [10.0, 15.0]
+
+  # 目标血量，需要 2-3 Agent 集火
+  target_resistance: [25.0, 35.0]
+
+reward:
+  # [CRITICAL FIX] 距离奖励的陷阱
+  # 将其设为 0。Agent 不应因为 "靠近" 而获得奖励。
+  # 它必须学会，只有 "造成伤害" 才是通往最终胜利的唯一途径。
+  # 这会强制它进行有意义的探索，而不是在目标旁边“刷分”。
+  dist_scale: 0.0
+
+  # 伤害奖励：现在是获得正反馈的主要方式（在击杀前）
+  damage_scale: 0.1
+
+  # 击杀大奖：最终目标，其数值必须远大于单步伤害奖励的总和
+  success_bonus: 20.0
+
+  # 冲突惩罚：在学会合作之前，保持为 0
+  conflict_penalty: 0.0

@@ -1,0 +1,68 @@
+# FILE: configs/final_config.yaml
+# 这是最终的、经过验证的配置，用于配合修复了核心BUG的 QMIX 算法
+
+# -------------------
+# --- AGENT CONFIG --
+# -------------------
+agent_name: "QMIX"
+
+training:
+  seed: 42
+  total_timesteps: 2000000
+  start_training_steps: 5000
+  eval_interval: 5000
+  eval_episodes: 10 # 增加评估 episode 数量，结果更可信
+  save_interval: 50000
+
+params:
+  # 这部分会被 main.py 动态覆盖，仅作占位
+  num_agents: 4
+  obs_dim: 0
+  action_dim: 0
+
+  # Q-Learning
+  gamma: 0.99
+  lr: 0.0005
+
+  # 探索策略 (延长探索，因为现在任务更有挑战性了)
+  epsilon_start: 1.0
+  epsilon_end: 0.05
+  epsilon_decay_steps: 150000
+
+  # 网络与 Buffer
+  target_update_freq: 200
+  batch_size: 128
+  buffer_size: 10000
+
+model:
+  agent_network:
+    hidden_dim: 128
+  mixing_network:
+    hidden_dim: 64
+    embed_dim: 64
+
+# -------------------
+# ---- ENV CONFIG ---
+# -------------------
+env_name: "USVTaskAllocation-v0"
+
+env_params:
+  map_size: 1000.0
+  num_agents: 4
+  num_targets: 4
+
+  # 给予充足时间
+  max_steps: 200
+
+  # 实体属性
+  agent_speed_range: [15.0, 25.0]
+  agent_detect_range: [300.0, 400.0]
+  agent_combat_power: [10.0, 15.0]
+  target_resistance: [25.0, 35.0]
+
+reward:
+  # 稀疏但正确的奖励
+  dist_scale: 0.0
+  damage_scale: 0.1
+  success_bonus: 20.0
+  conflict_penalty: 0.0

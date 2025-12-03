@@ -1,0 +1,32 @@
+# FILE: configs/hasac_config.yaml
+# ===================================================================
+# HA-SAC (Hybrid Attention SAC) 算法配置文件
+# ===================================================================
+
+agent_name: "HA_SAC"
+params:
+  num_agents: 6
+  num_targets: 4
+  obs_dim: 22
+  action_dim: 5
+
+  gamma: 0.99
+  alpha: 0.2           # 熵系数 (Temperature)
+  lr: 0.0003
+  tau: 0.005
+
+  buffer_size: 500000
+  batch_size: 256
+
+  # 注意力机制参数
+  attend_heads: 4
+
+model:
+  hidden_dim: 128
+
+training:
+  total_timesteps: 2000000
+  log_interval: 1000
+  eval_interval: 5000
+  save_interval: 50000
+# END OF FILE: configs/hasac_config.yaml

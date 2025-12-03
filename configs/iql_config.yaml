@@ -1,0 +1,36 @@
+# ===================================================================
+# IQL (Independent Q-Learning) 算法配置文件
+# ===================================================================
+
+# --- 智能体参数 (Agent Parameters) ---
+agent_name: "IQL"
+params:
+  num_agents: 6                # 智能体数量 (USV数量)
+  obs_dim: 22                  # 单个智能体的观测维度 (将在环境实现时精确化)
+  action_dim: 5                # 单个智能体的动作维度 (N+1, e.g., 4个目标 + 1个待机)
+
+  # -- Q-Learning 超参数 --
+  gamma: 0.99                  # 折扣因子
+  lr: 0.0005                   # 学习率
+
+  # -- 经验回放池 --
+  buffer_size: 500000          # 经验池大小
+  batch_size: 256              # 训练批次大小
+
+  # -- 探索策略 (Epsilon-Greedy) --
+  epsilon_start: 1.0           # 初始探索率
+  epsilon_end: 0.05            # 最终探索率
+  epsilon_decay_steps: 100000  # 探索率衰减步数
+
+  # -- 网络更新 --
+  target_update_freq: 500      # 目标网络更新频率 (按训练步数计)
+
+# --- 网络模型参数 (Model Parameters) ---
+model:
+  q_network:
+    hidden_dims: [128, 64]     # Q 网络隐藏层维度
+
+# --- 训练参数 (Training Parameters) ---
+training:
+  total_timesteps: 2000000     # 总训练步数
+  log_interval: 1000           # 日志记录间隔
