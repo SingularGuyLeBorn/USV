@@ -1,10 +1,13 @@
 # FILE: trainer.py
 # -*- coding: utf-8 -*-
 """
-通用训练器类 - 深度诊断版
+通用训练器类 - 科学评估版 (Scientific Eval)
 [Update]:
-1. 大幅增强 Evaluate 日志，输出每局详细数据。
-2. 统计 Min/Max/Mean Steps，帮助判断是否在拖延时间。
+1. 【核心】实现了固定评估种子 (Fixed Evaluation Seeds)。
+   确保每次评估面对的都是完全相同的32个地图配置(怪的位置、USV出生点)，
+   从而保证算法对比的公平性。
+2. 保持详细的击杀分布输出。
+3. 增加 Step Limit 警告。
 """
 import os
 import time
@@ -15,10 +18,11 @@ import random
 import swanlab
 import platform
 from typing import Dict, Any
+from collections import Counter
 
 
 def set_seed(seed: int):
-    """固定所有随机种子，确保实验可复现"""
+    """固定全局随机种子"""
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -32,16 +36,20 @@ class Trainer:
         self.agent = agent
         self.cfg = config['training']
 
-        # 1. 设置随机种子
+        # 1. 全局种子 (用于训练过程的随机性)
         self.seed = self.cfg.get('seed', 42)
         set_seed(self.seed)
 
-        # 2. 读取训练参数
         self.total_timesteps = self.cfg['total_timesteps']
         self.start_training_steps = self.cfg.get('start_training_steps', 10000)
 
-        self.eval_interval = self.cfg.get('eval_interval', 2000)
-        self.eval_episodes = self.cfg.get('eval_episodes', 5)
+        self.eval_interval = self.cfg.get('eval_interval', 20000)
+        self.eval_episodes = self.cfg.get('eval_episodes', 32)
+
+        # 2. [CRITICAL] 生成固定的评估种子列表
+        # 无论何时调用 evaluate，都使用这组种子
+        # 偏移量 10000 是为了避开训练初期的随机序列，保证测试集和训练集分布独立
+        self.eval_seeds = [self.seed + 10000 + i for i in range(self.eval_episodes)]
 
         self.global_step = 0
         self.episode_num = 0
@@ -49,15 +57,16 @@ class Trainer:
         self.model_dir = os.path.join("results", "models")
         os.makedirs(self.model_dir, exist_ok=True)
 
-        # Windows 兼容性检查
         self.is_windows = platform.system() == "Windows"
         if self.is_windows:
             logging.warning("Running on Windows. Ignoring potential 'grep' warnings.")
 
     def run(self):
-        logging.info(f"🚀 Training Started! Max Steps: {self.total_timesteps} | Seed: {self.seed}")
+        logging.info(f"🚀 Training Started! Max Steps: {self.total_timesteps} | Global Seed: {self.seed}")
+        logging.info(f"🔒 Fixed Evaluation Seeds: {self.eval_seeds[0]} - {self.eval_seeds[-1]}")
         logging.info(f"🔥 Warmup Steps: {self.start_training_steps}")
 
+        # 训练开始时，重置环境 (使用全局种子)
         obs, _ = self.env.reset(seed=self.seed)
         episode_reward = 0
         episode_step = 0
@@ -65,21 +74,19 @@ class Trainer:
         recent_success = []
 
         while self.global_step < self.total_timesteps:
-            # --- 1. 动作选择 ---
+            # --- 1. Action Selection ---
             if self.global_step < self.start_training_steps:
                 actions = np.random.randint(0, self.agent.action_dim, size=self.agent.num_agents)
             else:
                 actions = self.agent.select_actions(obs, training=True)
 
-            # --- 2. 环境交互 ---
+            # --- 2. Environment Step ---
             next_obs, rewards, dones, truncated, info = self.env.step(actions)
-
             done_bool = np.any(dones) or truncated
 
-            # 推入经验池
             self.agent.replay_buffer.push(obs, actions, rewards, next_obs, dones)
 
-            # --- 3. 模型训练 ---
+            # --- 3. Learning ---
             train_metrics = {}
             if self.global_step >= self.start_training_steps:
                 train_metrics = self.agent.learn()
@@ -89,7 +96,7 @@ class Trainer:
             episode_step += 1
             self.global_step += 1
 
-            # --- 4. Episode 结束处理 ---
+            # --- 4. Episode End ---
             if done_bool:
                 self.episode_num += 1
                 recent_rewards.append(episode_reward)
@@ -108,30 +115,29 @@ class Trainer:
                     "Training/Success_Rate": np.mean(recent_success),
                     "Training/Episode_Length": episode_step
                 }
-
                 if phase_name == "TRAIN" and train_metrics:
                     logs.update({
                         "Debug/Loss": train_metrics.get('loss', 0),
                         "Debug/Mean_Q": train_metrics.get('mean_q', 0)
                     })
-
                 swanlab.log(logs, step=self.global_step)
 
-                # 只在每10局打印一次，避免刷屏
                 if self.episode_num % 10 == 0:
-                    logging.info(f"[{phase_name}] Ep {self.episode_num:04d} | Step {self.global_step} | "
+                    logging.info(f"[{phase_name}] Ep {self.episode_num:05d} | Step {self.global_step} | "
                                  f"Rew: {episode_reward:.2f} | "
                                  f"Succ: {np.mean(recent_success) * 100:.1f}%")
 
+                # 训练模式下，reset 不需要传特定种子，让它自然随机下去
+                # Gymnasium 的 RandomNumberGenerator 会自动维护状态
                 obs, _ = self.env.reset()
                 episode_reward = 0
                 episode_step = 0
 
-            # --- 5. 定期评估 ---
+            # --- 5. Evaluation ---
             if self.global_step % self.eval_interval == 0:
                 self.evaluate()
                 if self.global_step > self.start_training_steps:
-                    if self.global_step % self.cfg.get('save_interval', 50000) == 0:
+                    if self.global_step % self.cfg.get('save_interval', 200000) == 0:
                         self.agent.save_model(os.path.join(self.model_dir, f"step_{self.global_step}.pt"))
 
         logging.info("Training Finished.")
@@ -140,7 +146,7 @@ class Trainer:
 
     def evaluate(self):
         """
-        评估函数：使用贪婪策略，详细统计失败原因
+        评估函数：使用固定的种子集合进行测试
         """
         eval_stats = {
             "rewards": [],
@@ -150,13 +156,17 @@ class Trainer:
             "timeout": []
         }
 
-        for i in range(self.eval_episodes):
-            obs, _ = self.env.reset()
+        # [CRITICAL] 遍历预设的固定种子列表
+        for seed_idx, seed in enumerate(self.eval_seeds):
+            # 使用指定种子重置环境，保证场景完全可复现
+            obs, _ = self.env.reset(seed=seed)
+
             done = False
             ep_reward = 0
             steps = 0
 
             while not done:
+                # 评估模式：确定性策略 (或极低噪声)
                 actions = self.agent.select_actions(obs, training=False)
                 next_obs, rewards, dones, truncated, info = self.env.step(actions)
                 ep_reward += np.mean(rewards)
@@ -169,32 +179,50 @@ class Trainer:
                     eval_stats["steps"].append(steps)
                     eval_stats["killed"].append(info.get('killed_count', 0))
                     eval_stats["success"].append(1 if info.get('is_success') else 0)
-                    eval_stats["timeout"].append(1 if truncated and not info.get('is_success') else 0)
+                    # 只有当truncated为真且没有成功时，才算超时失败
+                    is_timeout = 1 if (truncated and not info.get('is_success')) else 0
+                    eval_stats["timeout"].append(is_timeout)
 
-        # 统计分析
+        # --- Metrics Calculation ---
         avg_reward = np.mean(eval_stats["rewards"])
         win_rate = np.mean(eval_stats["success"])
         avg_killed = np.mean(eval_stats["killed"])
         avg_steps = np.mean(eval_stats["steps"])
         timeout_rate = np.mean(eval_stats["timeout"])
 
-        min_steps = np.min(eval_stats["steps"])
-        max_steps = np.max(eval_stats["steps"])
+        # --- Kill Distribution ---
+        num_targets = self.env.num_targets
+        kill_counts = Counter(eval_stats["killed"])
+        total_eps = len(self.eval_seeds)
 
-        logging.info(f"⭐⭐ Evaluation @ Step {self.global_step} ⭐⭐")
-        logging.info(f"    Avg Reward : {avg_reward:.2f}")
-        logging.info(f"    Win Rate   : {win_rate * 100:.1f}%")
-        logging.info(f"    Avg Killed : {avg_killed:.1f}")
-        logging.info(f"    Avg Steps  : {avg_steps:.1f} (Min: {min_steps}, Max: {max_steps})")
-        logging.info(f"    Timeout Rate: {timeout_rate * 100:.1f}%")
+        print("\n" + "=" * 50)
+        logging.info(f"⭐⭐ EVALUATION REPORT @ Step {self.global_step} ⭐⭐")
+        print(f"  > Win Rate   : {win_rate * 100:.2f}%")
+        print(f"  > Avg Reward : {avg_reward:.2f}")
+        print(f"  > Avg Killed : {avg_killed:.2f} / {num_targets}")
+        print(f"  > Avg Steps  : {avg_steps:.1f}")
+        print(f"  > Timeout    : {timeout_rate * 100:.1f}%")
+        print("-" * 30)
+        print("  [Kill Distribution]")
+        for k in range(num_targets + 1):
+            count = kill_counts.get(k, 0)
+            percent = (count / total_eps) * 100
+            marker = " <--" if k == num_targets else ""
+            print(f"  - Kill {k}: {count:02d} ({percent:5.1f}%){marker}")
+        print("=" * 50 + "\n")
 
-        # 打印详细的最后3局情况，看看死因
-        logging.info(f"    Last 3 Eps Details: Steps={eval_stats['steps'][-3:]}, Killed={eval_stats['killed'][-3:]}")
-
-        swanlab.log({
+        # SwanLab Logging
+        log_dict = {
             "Eval/Avg_Reward": avg_reward,
             "Eval/Win_Rate": win_rate,
             "Eval/Avg_Killed": avg_killed,
             "Eval/Avg_Steps": avg_steps,
             "Eval/Timeout_Rate": timeout_rate
-        }, step=self.global_step)
+        }
+        for k in range(num_targets + 1):
+            count = kill_counts.get(k, 0)
+            log_dict[f"Eval_Dist/Kill_{k}_Percent"] = count / total_eps
+
+        swanlab.log(log_dict, step=self.global_step)
+
+# END OF FILE: trainer.py

@@ -1,7 +1,8 @@
 # FILE: agents/qmix.py
-# [Final Version - Evaluation Fix]:
-# 在评估模式(training=False)下，强制保留 0.05 的 Epsilon。
-# 这是为了打破多智能体在确定性策略下的"对称性死锁"。
+# [Stability Fix]:
+# 1. 加强梯度裁剪 (clip_grad_norm_ = 5.0) 防止 Reward 变大后梯度爆炸。
+# 2. 保持 Soft Update。
+
 import random
 import numpy as np
 import torch
@@ -21,8 +22,11 @@ class QMIX_Agent:
 
         self.gamma = agent_params['gamma']
         self.lr = agent_params['lr']
-        self.target_update_freq = agent_params['target_update_freq']
         self.batch_size = agent_params['batch_size']
+
+        self.use_soft_update = agent_params.get('use_soft_update', True)
+        self.tau = agent_params.get('tau', 0.005)
+        self.target_update_freq = agent_params.get('target_update_freq', 200)
 
         self.epsilon = agent_params['epsilon_start']
         self.epsilon_min = agent_params['epsilon_end']
@@ -30,15 +34,14 @@ class QMIX_Agent:
 
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-        self.agent_net = QMIXAgentNet(self.obs_dim, self.action_dim, model_params['agent_network']['hidden_dim']).to(
-            self.device)
-        self.target_agent_net = QMIXAgentNet(self.obs_dim, self.action_dim,
-                                             model_params['agent_network']['hidden_dim']).to(self.device)
+        hidden_dim = model_params['agent_network']['hidden_dim']
+        mix_hidden_dim = model_params['mixing_network']['hidden_dim']
 
-        self.mixer = QMIXMixer(self.num_agents, self.state_dim, model_params['mixing_network']['hidden_dim']).to(
-            self.device)
-        self.target_mixer = QMIXMixer(self.num_agents, self.state_dim, model_params['mixing_network']['hidden_dim']).to(
-            self.device)
+        self.agent_net = QMIXAgentNet(self.obs_dim, self.action_dim, hidden_dim).to(self.device)
+        self.target_agent_net = QMIXAgentNet(self.obs_dim, self.action_dim, hidden_dim).to(self.device)
+
+        self.mixer = QMIXMixer(self.num_agents, self.state_dim, mix_hidden_dim).to(self.device)
+        self.target_mixer = QMIXMixer(self.num_agents, self.state_dim, mix_hidden_dim).to(self.device)
 
         self.params = list(self.agent_net.parameters()) + list(self.mixer.parameters())
         self.optimizer = torch.optim.Adam(self.params, lr=self.lr)
@@ -58,20 +61,17 @@ class QMIX_Agent:
     def select_actions(self, observations: np.ndarray, training: bool = True) -> np.ndarray:
         actions = []
 
-        # [CRITICAL LOGIC] 决定当前的探索率
         if training:
             self.epsilon = max(self.epsilon_min, self.epsilon - self.epsilon_decay)
             current_epsilon = self.epsilon
         else:
-            # 评估模式下，保留 5% 的随机性来打破对称性死锁
-            # 如果是纯贪婪 (epsilon=0)，所有 Agent 会做出一模一样的动作，导致效率极低
-            current_epsilon = 0.05
+            current_epsilon = 0.02
 
         with torch.no_grad():
             obs_tensor = torch.tensor(observations, dtype=torch.float32, device=self.device)
             q_values = self.agent_net(obs_tensor)
 
-            # 动作屏蔽索引逻辑 (保持不变)
+            # Action Masking
             self_feats_dim = 6
             id_feats_dim = self.num_agents
             teammate_feats_dim = (self.num_agents - 1) * 3
@@ -91,18 +91,21 @@ class QMIX_Agent:
             masked_q_values[mask == 0.0] = -float('inf')
 
             for i in range(self.num_agents):
-                # 使用 current_epsilon 进行选择
                 if random.random() < current_epsilon:
                     available_actions = torch.nonzero(mask[i]).squeeze(1).cpu().numpy()
                     if len(available_actions) > 0:
                         action = np.random.choice(available_actions)
                     else:
-                        action = 0  # Fallback
+                        action = 0
                 else:
                     action = torch.argmax(masked_q_values[i]).item()
                 actions.append(action)
 
         return np.array(actions, dtype=np.int64)
+
+    def _soft_update(self, target, source, tau):
+        for target_param, param in zip(target.parameters(), source.parameters()):
+            target_param.data.copy_(target_param.data * (1.0 - tau) + param.data * tau)
 
     def learn(self) -> Dict[str, float]:
         if len(self.replay_buffer) < self.batch_size:
@@ -127,7 +130,7 @@ class QMIX_Agent:
         with torch.no_grad():
             q_targets_all = self.target_agent_net(next_obs)
 
-            # next_obs 动作屏蔽
+            # Target Masking
             self_feats_dim = 6
             id_feats_dim = self.num_agents
             teammate_feats_dim = (self.num_agents - 1) * 3
@@ -157,12 +160,19 @@ class QMIX_Agent:
 
         self.optimizer.zero_grad()
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(self.params, 10.0)
+
+        # [CRITICAL] 调低梯度裁剪阈值，防止稠密奖励导致的大梯度冲击
+        torch.nn.utils.clip_grad_norm_(self.params, 5.0)
+
         self.optimizer.step()
 
-        if self.train_step_counter % self.target_update_freq == 0:
-            self.target_agent_net.load_state_dict(self.agent_net.state_dict())
-            self.target_mixer.load_state_dict(self.mixer.state_dict())
+        if self.use_soft_update:
+            self._soft_update(self.target_agent_net, self.agent_net, self.tau)
+            self._soft_update(self.target_mixer, self.mixer, self.tau)
+        else:
+            if self.train_step_counter % self.target_update_freq == 0:
+                self.target_agent_net.load_state_dict(self.agent_net.state_dict())
+                self.target_mixer.load_state_dict(self.mixer.state_dict())
 
         return {"loss": loss.item(), "mean_q": q_total_eval.mean().item()}
 
@@ -176,3 +186,5 @@ class QMIX_Agent:
         ckpt = torch.load(path, map_location=self.device)
         self.agent_net.load_state_dict(ckpt['agent'])
         self.mixer.load_state_dict(ckpt['mixer'])
+
+# END OF FILE: agents/qmix.py

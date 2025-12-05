@@ -2,18 +2,19 @@
 # -*- coding: utf-8 -*-
 """
 主程序入口 - 最终稳定版
-- 默认加载 env_config.yaml
-- SwanLab 项目更新为 "-Stable" 后缀以区分实验
+- 集成了 FeasibilityFilter，在训练前进行自动诊断。
 """
 import argparse
 import logging
 import yaml
 import os
+import sys
 import swanlab
 from typing import Dict, Any
 
 from env.usv_env import USVTaskAllocationEnv
 from trainer import Trainer
+from utils.feasibility_filter import FeasibilityFilter  # [NEW]
 
 # 引入所有算法 Agent
 from agents.iql import IQL_Agent
@@ -55,8 +56,8 @@ def main(args: argparse.Namespace) -> None:
 
     # 2. 初始化 SwanLab
     swanlab.init(
-        project="USV-Task-Allocation-Stable",  # 新建一个项目，避免与旧日志混淆
-        experiment_name=f"{algo_config['agent_name']}_FinalStable",
+        project="USV-Task-Allocation-Stable",
+        experiment_name=f"{algo_config['agent_name']}_FeasibilityCheck",
         config=full_config,
         mode="cloud"
     )
@@ -64,6 +65,19 @@ def main(args: argparse.Namespace) -> None:
     # 3. 初始化环境
     env = USVTaskAllocationEnv(env_config)
     logging.info(f"Environment initialized: {env_config['env_name']}")
+
+    # --- [NEW] Feasibility Check (核心过滤模块) ---
+    logging.info(">>> Running Pre-flight Checks...")
+    feasibility_checker = FeasibilityFilter(env, full_config)
+    is_feasible = feasibility_checker.check()
+
+    if not is_feasible:
+        logging.error("⛔ ABORTING: The task is physically impossible with current settings!")
+        logging.error("Please increase 'max_steps' or 'agent_speed', or reduce 'map_size'.")
+        sys.exit(1)  # 强制退出，节省时间
+
+    logging.info(">>> Checks passed. Proceeding to agent initialization.")
+    # --------------------------------------------
 
     # 4. 初始化智能体
     algo_config['params']['obs_dim'] = env.observation_space.shape[0]
@@ -97,7 +111,6 @@ def main(args: argparse.Namespace) -> None:
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
-    # 默认使用最终的、最稳定的配置文件
     parser.add_argument('--config', type=str, default='./configs/env_config.yaml',
                         help="Path to the all-in-one YAML configuration file.")
     cli_args = parser.parse_args()

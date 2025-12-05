@@ -7,18 +7,31 @@ import torch.nn.functional as F
 class QMIXAgentNet(nn.Module):
     """
     单个智能体的 Q 网络 (局部 Q 值)
-    这里使用 MLP 结构，而非 RNN，以保持与其他 Baseline 的公平对比。
+    改进版: 增加 LayerNorm 和 正交初始化，提升稳定性。
     """
 
     def __init__(self, obs_dim, action_dim, hidden_dim):
         super(QMIXAgentNet, self).__init__()
+
+        # 使用 LayerNorm 有助于防止梯度爆炸/消失
         self.net = nn.Sequential(
             nn.Linear(obs_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
             nn.ReLU(),
             nn.Linear(hidden_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
             nn.ReLU(),
             nn.Linear(hidden_dim, action_dim)
         )
+
+        # 权重初始化
+        self.apply(self._init_weights)
+
+    def _init_weights(self, m):
+        if isinstance(m, nn.Linear):
+            nn.init.orthogonal_(m.weight, gain=nn.init.calculate_gain('relu'))
+            if m.bias is not None:
+                nn.init.constant_(m.bias, 0)
 
     def forward(self, obs):
         return self.net(obs)
@@ -39,7 +52,6 @@ class QMIXMixer(nn.Module):
         self.embed_dim = mixing_embed_dim
 
         # Hypernetwork 1: 生成第一层的权重 (state -> weights)
-        # 输出维度是 num_agents * embed_dim，之后会 reshape
         self.hyper_w_1 = nn.Sequential(
             nn.Linear(self.state_dim, self.embed_dim),
             nn.ReLU(),
@@ -62,6 +74,14 @@ class QMIXMixer(nn.Module):
             nn.ReLU(),
             nn.Linear(self.embed_dim, 1)
         )
+
+        self.apply(self._init_weights)
+
+    def _init_weights(self, m):
+        if isinstance(m, nn.Linear):
+            nn.init.orthogonal_(m.weight, gain=nn.init.calculate_gain('relu'))
+            if m.bias is not None:
+                nn.init.constant_(m.bias, 0)
 
     def forward(self, agent_qs, states):
         # agent_qs: (batch_size, num_agents)
@@ -91,4 +111,5 @@ class QMIXMixer(nn.Module):
         q_tot = torch.bmm(hidden, w2) + b2  # (bs, 1, 1)
 
         return q_tot.view(bs, 1)
+
 # END OF FILE: models/qmix_models.py
