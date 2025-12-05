@@ -1,8 +1,4 @@
 # FILE: agents/qmix.py
-# [Stability Fix]:
-# 1. 加强梯度裁剪 (clip_grad_norm_ = 5.0) 防止 Reward 变大后梯度爆炸。
-# 2. 保持 Soft Update。
-
 import random
 import numpy as np
 import torch
@@ -28,9 +24,12 @@ class QMIX_Agent:
         self.tau = agent_params.get('tau', 0.005)
         self.target_update_freq = agent_params.get('target_update_freq', 200)
 
+        # Epsilon Decay Parameters
         self.epsilon = agent_params['epsilon_start']
         self.epsilon_min = agent_params['epsilon_end']
-        self.epsilon_decay = (self.epsilon - self.epsilon_min) / agent_params['epsilon_decay_steps']
+        self.epsilon_decay_steps = agent_params['epsilon_decay_steps']
+        # 计算每步衰减量
+        self.epsilon_decay = (self.epsilon - self.epsilon_min) / self.epsilon_decay_steps
 
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -56,22 +55,30 @@ class QMIX_Agent:
             num_agents=self.num_agents,
             device=self.device
         )
-        self.train_step_counter = 0
 
     def select_actions(self, observations: np.ndarray, training: bool = True) -> np.ndarray:
+        """
+        选择动作。
+        Training=True: 执行 Epsilon 衰减，并使用当前 Epsilon 进行采样。
+        Training=False: 不衰减，使用极小值或 0 进行 Greedy 选择。
+        """
         actions = []
 
+        # 1. 确定当前的探索率
         if training:
-            self.epsilon = max(self.epsilon_min, self.epsilon - self.epsilon_decay)
-            current_epsilon = self.epsilon
+            # 线性衰减
+            if self.epsilon > self.epsilon_min:
+                self.epsilon -= self.epsilon_decay
+            current_epsilon = max(self.epsilon_min, self.epsilon)
         else:
-            current_epsilon = 0.02
+            # 评估模式：纯贪婪 (Greedy)
+            current_epsilon = 0.0
 
         with torch.no_grad():
             obs_tensor = torch.tensor(observations, dtype=torch.float32, device=self.device)
             q_values = self.agent_net(obs_tensor)
 
-            # Action Masking
+            # --- Action Masking (屏蔽死亡目标) ---
             self_feats_dim = 6
             id_feats_dim = self.num_agents
             teammate_feats_dim = (self.num_agents - 1) * 3
@@ -82,22 +89,27 @@ class QMIX_Agent:
             mask = torch.ones_like(q_values)
             for i in range(self.num_agents):
                 for j in range(num_targets):
+                    # +5 是因为 'alive' 标志位在每个Target特征的第6位
                     alive_flag_idx = target_feats_start_idx + j * TARGET_FEAT_SIZE + 5
                     if alive_flag_idx < self.obs_dim:
                         if observations[i, alive_flag_idx] == 0.0:
                             mask[i, j + 1] = 0.0
 
+            # 将无效动作的 Q 值设为负无穷
             masked_q_values = q_values.clone()
             masked_q_values[mask == 0.0] = -float('inf')
 
+            # --- Epsilon-Greedy Selection ---
             for i in range(self.num_agents):
                 if random.random() < current_epsilon:
+                    # 随机选择 (仅在有效 mask 内)
                     available_actions = torch.nonzero(mask[i]).squeeze(1).cpu().numpy()
                     if len(available_actions) > 0:
                         action = np.random.choice(available_actions)
                     else:
                         action = 0
                 else:
+                    # 贪婪选择
                     action = torch.argmax(masked_q_values[i]).item()
                 actions.append(action)
 
@@ -111,7 +123,6 @@ class QMIX_Agent:
         if len(self.replay_buffer) < self.batch_size:
             return {}
 
-        self.train_step_counter += 1
         batch = self.replay_buffer.sample(self.batch_size)
 
         obs = batch['obs']
@@ -123,14 +134,16 @@ class QMIX_Agent:
         state = obs.reshape(self.batch_size, -1)
         next_state = next_obs.reshape(self.batch_size, -1)
 
+        # 1. Q_eval
         q_evals = self.agent_net(obs)
         q_evals = q_evals.gather(2, actions).squeeze(2)
         q_total_eval = self.mixer(q_evals, state)
 
+        # 2. Q_target (Double Q)
         with torch.no_grad():
             q_targets_all = self.target_agent_net(next_obs)
 
-            # Target Masking
+            # Masking for next state
             self_feats_dim = 6
             id_feats_dim = self.num_agents
             teammate_feats_dim = (self.num_agents - 1) * 3
@@ -160,10 +173,7 @@ class QMIX_Agent:
 
         self.optimizer.zero_grad()
         loss.backward()
-
-        # [CRITICAL] 调低梯度裁剪阈值，防止稠密奖励导致的大梯度冲击
-        torch.nn.utils.clip_grad_norm_(self.params, 5.0)
-
+        torch.nn.utils.clip_grad_norm_(self.params, 10.0)
         self.optimizer.step()
 
         if self.use_soft_update:

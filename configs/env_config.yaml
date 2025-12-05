@@ -1,7 +1,7 @@
 # FILE: configs/env_config.yaml
-# [Stability & Dense Reward Tuning]
-# 1. 扩大 Buffer 防止灾难性遗忘。
-# 2. 调整奖励系数以匹配 PBRS 设计。
+# [Complex Environment Update]
+# 1. 高耗能区域分散化：设置了 3 个不同的阻碍区，模拟泥沙、暗流和风暴。
+# 2. 差异化能耗：每个区域有不同的消耗倍率，强迫 Agent 进行路径规划决策。
 
 # -------------------
 # --- AGENT CONFIG --
@@ -12,10 +12,11 @@ training:
   seed: 42
   total_timesteps: 3000000
 
-  start_training_steps: 10000 # 稍微增加热身
+  start_training_steps: 10000
 
+  # 评估频率
   eval_interval: 20000
-  eval_episodes: 32
+  eval_episodes: 100
 
   save_interval: 100000
 
@@ -27,20 +28,16 @@ params:
   gamma: 0.99
   lr: 0.0005
 
-  # 探索策略
+  # Exploration
   epsilon_start: 1.0
   epsilon_end: 0.05
   epsilon_decay_steps: 50000
 
   use_soft_update: True
   tau: 0.005
-
   target_update_freq: 200
 
   batch_size: 128
-
-  # [CRITICAL FIX] 扩大经验池
-  # 50k 太小，容易被近期数据刷屏。100k 能保留更多历史数据。
   buffer_size: 100000
 
 model:
@@ -59,10 +56,19 @@ env_params:
   map_size: 1000.0
   num_agents: 6
   num_targets: 6
-  max_steps: 400
+  max_steps: 300
 
-  high_cost_regions: [[300.0, 700.0, 0.0, 1000.0]]
-  high_cost_multiplier: 1.5
+  # [CRITICAL UPDATE] 复杂环境设置
+  # 格式: [x_min, x_max, y_min, y_max, cost_multiplier]
+  high_cost_regions:
+    # 区域1: 泥沙浅滩 (地图左侧中段) - 轻微阻碍 (1.5倍消耗)
+    - [100.0, 300.0, 400.0, 600.0, 1.5]
+
+    # 区域2: 湍流旋涡 (地图中心偏右) - 严重阻碍 (3.0倍消耗) -> Agent 应尽量绕开
+    - [600.0, 800.0, 300.0, 500.0, 3.0]
+
+    # 区域3: 强风暴带 (地图上方长条) - 中等阻碍 (2.0倍消耗)
+    - [200.0, 900.0, 800.0, 900.0, 2.0]
 
   attack_range: 100.0
   agent_speed_range: [20.0, 30.0]
@@ -71,25 +77,18 @@ env_params:
   target_resistance: [25.0, 35.0]
 
 reward:
-  # [Dense Reward Tuning]
+  # Shaping
+  pbrs_scale: 5.0
+  lock_on_bonus: 0.02
+  damage_scale: 0.2
+  team_focus_bonus: 0.1
 
-  # 1. Potential-Based Reward Shaping Scale
-  # 势能变化本身很小(0.00x), 需要放大才能被网络感知
-  pbrs_scale: 20.0
+  # Sparse
+  kill_bonus: 50.0
+  all_kill_bonus: 200.0
 
-  # 2. Combat & Lock-on
-  lock_on_bonus: 0.1   # 每一步如果在范围内就给分
-  damage_scale: 0.5    # 攻击收益
-
-  # 3. Teamwork
-  team_focus_bonus: 0.2 # 协作系数
-
-  # 4. Victory
-  kill_bonus: 10.0
-  all_kill_bonus: 50.0
-
-  # 5. Penalties
-  time_penalty: -0.01
-  standby_penalty: -0.1
-  energy_move_cost: 0.05
+  # Penalties
+  time_penalty: -0.02
+  standby_penalty: -0.2
+  energy_move_cost: 0.01
 # END OF FILE: configs/env_config.yaml
