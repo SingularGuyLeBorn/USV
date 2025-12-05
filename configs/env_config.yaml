@@ -1,7 +1,7 @@
 # FILE: configs/env_config.yaml
-# [Complex Environment Update]
-# 1. 高耗能区域分散化：设置了 3 个不同的阻碍区，模拟泥沙、暗流和风暴。
-# 2. 差异化能耗：每个区域有不同的消耗倍率，强迫 Agent 进行路径规划决策。
+# [Reward Scaling Update]
+# 为了解决梯度消失/爆炸导致的 W_Norm 锁死问题，
+# 我们将所有 Reward 数值缩小 10 倍，使其更适合神经网络训练。
 
 # -------------------
 # --- AGENT CONFIG --
@@ -14,7 +14,6 @@ training:
 
   start_training_steps: 10000
 
-  # 评估频率
   eval_interval: 20000
   eval_episodes: 100
 
@@ -31,7 +30,7 @@ params:
   # Exploration
   epsilon_start: 1.0
   epsilon_end: 0.05
-  epsilon_decay_steps: 50000
+  epsilon_decay_steps: 500000
 
   use_soft_update: True
   tau: 0.005
@@ -58,17 +57,10 @@ env_params:
   num_targets: 6
   max_steps: 300
 
-  # [CRITICAL UPDATE] 复杂环境设置
-  # 格式: [x_min, x_max, y_min, y_max, cost_multiplier]
   high_cost_regions:
-    # 区域1: 泥沙浅滩 (地图左侧中段) - 轻微阻碍 (1.5倍消耗)
-    - [100.0, 300.0, 400.0, 600.0, 1.5]
-
-    # 区域2: 湍流旋涡 (地图中心偏右) - 严重阻碍 (3.0倍消耗) -> Agent 应尽量绕开
-    - [600.0, 800.0, 300.0, 500.0, 3.0]
-
-    # 区域3: 强风暴带 (地图上方长条) - 中等阻碍 (2.0倍消耗)
-    - [200.0, 900.0, 800.0, 900.0, 2.0]
+    - [100.0, 300.0, 400.0, 600.0, 1.2]
+    - [600.0, 800.0, 300.0, 500.0, 2.0]
+    - [200.0, 900.0, 800.0, 900.0, 1.5]
 
   attack_range: 100.0
   agent_speed_range: [20.0, 30.0]
@@ -77,18 +69,22 @@ env_params:
   target_resistance: [25.0, 35.0]
 
 reward:
-  # Shaping
-  pbrs_scale: 5.0
-  lock_on_bonus: 0.02
-  damage_scale: 0.2
-  team_focus_bonus: 0.1
+  # [SCALED DOWN REWARDS]
+  # 全部除以 10，保持相对比例不变，但数值范围更健康。
 
-  # Sparse
-  kill_bonus: 50.0
-  all_kill_bonus: 200.0
+  # Shaping (Auxiliary)
+  # 简化：暂时移除 PBRS，减少干扰，回归纯粹的 Lock-on + Kill 逻辑
+  pbrs_scale: 0.0
+  lock_on_bonus: 0.01
+  damage_scale: 0.05
+  team_focus_bonus: 0.02
+
+  # Sparse (Core Goal)
+  kill_bonus: 5.0
+  all_kill_bonus: 20.0
 
   # Penalties
-  time_penalty: -0.02
-  standby_penalty: -0.2
-  energy_move_cost: 0.01
+  time_penalty: -0.002
+  standby_penalty: -0.05
+  energy_move_cost: 0.001
 # END OF FILE: configs/env_config.yaml

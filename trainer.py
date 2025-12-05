@@ -1,11 +1,10 @@
 # FILE: trainer.py
 # -*- coding: utf-8 -*-
 """
-通用训练器类 - Epsilon 显式监控版
+通用训练器类 - 梯度监控版
 [Visual Upgrade]:
-1. 训练日志明确打印 TrainEps (保留4位小数)。
-2. 评估头部明确打印 "Train Eps vs Eval Eps" 对比，消除疑惑。
-3. 保持模型活性监测 (W_Norm)。
+1. 增加 [G_Norm] (Gradient Norm) 监控。
+   如果 G_Norm 长期为 0，说明梯度消失；如果极大，说明梯度爆炸。
 """
 import os
 import logging
@@ -60,7 +59,7 @@ class Trainer:
         self.episode_num = 0
 
     def _get_model_stats(self):
-        """计算模型权重的L2范数，证明参数在变化"""
+        """计算模型权重的L2范数"""
         total_norm = 0.0
         for p in self.agent.params:
             param_norm = p.data.norm(2)
@@ -68,17 +67,14 @@ class Trainer:
         return total_norm ** 0.5
 
     def _print_kill_histogram(self, kill_counts: Counter, num_targets: int, total_eps: int):
-        """在控制台打印漂亮的字符直方图"""
         print(f"  [Kill Distribution Analysis] (N={total_eps})")
         for k in range(num_targets + 1):
             count = kill_counts.get(k, 0)
             percent = (count / total_eps) * 100
 
-            # 制作进度条
-            bar_len = int(percent / 4)  # 25个字符 = 100%
+            bar_len = int(percent / 4)
             bar = "█" * bar_len + "░" * (25 - bar_len)
 
-            # 高亮全歼
             marker = "🏆" if k == num_targets and count > 0 else "  "
             if k == num_targets:
                 label = f"ALL({k})"
@@ -103,9 +99,12 @@ class Trainer:
         recent_rewards = []
         recent_success = []
 
+        # 记录最近一次的梯度范数
+        last_grad_norm = 0.0
+
         while self.global_step < self.total_timesteps:
 
-            # --- 1. Action Selection ---
+            # --- 1. Action ---
             if self.global_step < self.start_training_steps:
                 actions = np.random.randint(0, self.agent.action_dim, size=self.agent.num_agents)
             else:
@@ -122,6 +121,7 @@ class Trainer:
             train_metrics = {}
             if self.global_step >= self.start_training_steps:
                 train_metrics = self.agent.learn()
+                last_grad_norm = train_metrics.get('grad_norm', 0.0)
 
             obs = next_obs
             episode_reward += np.mean(rewards)
@@ -138,17 +138,17 @@ class Trainer:
                 recent_success.append(is_success)
                 if len(recent_success) > 100: recent_success.pop(0)
 
-                # 获取当前 Epsilon
                 current_epsilon = getattr(self.agent, 'epsilon', 0.0)
 
                 # SwanLab
                 logs = {
                     "Reward/Episode_Reward": episode_reward,
                     "Reward/Smoothed_Reward": np.mean(recent_rewards),
-                    "Training/Epsilon": current_epsilon,  # 记录
+                    "Training/Epsilon": current_epsilon,
                     "Training/Success_Rate": np.mean(recent_success),
                     "Training/Episode_Length": episode_step,
-                    "Debug/Model_Weight_Norm": self._get_model_stats()
+                    "Debug/Model_Weight_Norm": self._get_model_stats(),
+                    "Debug/Grad_Norm": last_grad_norm  # 记录梯度
                 }
                 if train_metrics:
                     logs.update({
@@ -157,15 +157,15 @@ class Trainer:
                     })
                 swanlab.log(logs, step=self.global_step)
 
-                # Console Print (Simplified for frequent updates)
                 if self.episode_num % 20 == 0:
                     phase = "WARMUP" if self.global_step < self.start_training_steps else "TRAIN"
                     weight_norm = self._get_model_stats()
 
                     logging.info(
                         f"[{phase:^6}] Ep {self.episode_num:05d} | Step {self.global_step / 1000:6.1f}k | "
-                        f"TrainEps: {current_epsilon:.4f} | "  # <--- 显式打印 TrainEps
+                        f"Eps: {current_epsilon:.4f} | "
                         f"W_Norm: {weight_norm:.2f} | "
+                        f"G_Norm: {last_grad_norm:.4f} | "  # 关注这个！
                         f"Rew: {np.mean(recent_rewards):6.2f} | "
                         f"Succ: {np.mean(recent_success) * 100:4.1f}%"
                     )
@@ -185,13 +185,10 @@ class Trainer:
         swanlab.finish()
 
     def evaluate(self):
-        """
-        旗舰级详细评估报告
-        """
+        """Evaluate"""
         current_train_eps = getattr(self.agent, 'epsilon', 0.0)
 
         print("\n" + "=" * 80)
-        # 明确展示: 训练到了哪个 Epsilon, 本次评估用的是哪个 Epsilon
         logging.info(f"🔎 EVALUATION @ Step {self.global_step}")
         logging.info(f"   ► Current Training Epsilon : {current_train_eps:.4f}")
         logging.info(f"   ► Evaluation Mode          : GREEDY (Eps=0.0000)")
@@ -221,14 +218,12 @@ class Trainer:
                 if np.any(dones) or truncated:
                     done = True
                     is_win = 1 if info.get('is_success') else 0
-
                     eval_stats["rewards"].append(ep_reward)
                     eval_stats["success"].append(is_win)
                     eval_stats["killed"].append(info.get('killed_count', 0))
                     eval_stats["steps"].append(steps)
                     eval_stats["timeout"].append(1 if truncated and not is_win else 0)
 
-        # 统计分析
         n_eps = len(self.eval_seeds)
         win_rate = np.mean(eval_stats["success"])
         avg_rew = np.mean(eval_stats["rewards"])
@@ -238,10 +233,8 @@ class Trainer:
         timeout_rate = np.mean(eval_stats["timeout"])
 
         kill_counts = Counter(eval_stats["killed"])
-
         current_weight_norm = self._get_model_stats()
 
-        # --- 打印报表 ---
         print(f"  📊 Summary (N={n_eps}):")
         print(f"     ► Model W_Norm   : {current_weight_norm:.4f}")
         print(f"     ► Win Rate       : {win_rate * 100:6.2f}%  {'🔥' if win_rate > 0.8 else ''}")
@@ -251,12 +244,10 @@ class Trainer:
         print(f"     ► Timeout Rate   : {timeout_rate * 100:6.2f}%")
         print("-" * 40)
 
-        # 打印直方图
         self._print_kill_histogram(kill_counts, self.env.num_targets, n_eps)
 
         print("=" * 80 + "\n")
 
-        # 上传 SwanLab
         swanlab.log({
             "Eval/Win_Rate": win_rate,
             "Eval/Avg_Reward": avg_rew,
