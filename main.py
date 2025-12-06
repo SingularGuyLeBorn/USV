@@ -1,8 +1,7 @@
 # FILE: main.py
 # -*- coding: utf-8 -*-
 """
-主程序入口 - 最终稳定版
-- 集成了 FeasibilityFilter，在训练前进行自动诊断。
+主程序入口 - 支持 Stable-QMIX (Module A)
 """
 import argparse
 import logging
@@ -14,11 +13,12 @@ from typing import Dict, Any
 
 from env.usv_env import USVTaskAllocationEnv
 from trainer import Trainer
-from utils.feasibility_filter import FeasibilityFilter  # [NEW]
+from utils.feasibility_filter import FeasibilityFilter
 
 # 引入所有算法 Agent
 from agents.iql import IQL_Agent
 from agents.qmix import QMIX_Agent
+from agents.stable_qmix import StableQMIX_Agent # [NEW] Module A
 from agents.maddpg import MADDPG_Agent
 from agents.hasac import HA_SAC_Agent
 
@@ -57,7 +57,7 @@ def main(args: argparse.Namespace) -> None:
     # 2. 初始化 SwanLab
     swanlab.init(
         project="USV-Task-Allocation-Stable",
-        experiment_name=f"{algo_config['agent_name']}_FeasibilityCheck",
+        experiment_name=f"{algo_config['agent_name']}_Experiment",
         config=full_config,
         mode="cloud"
     )
@@ -66,26 +66,19 @@ def main(args: argparse.Namespace) -> None:
     env = USVTaskAllocationEnv(env_config)
     logging.info(f"Environment initialized: {env_config['env_name']}")
 
-    # --- [NEW] Feasibility Check (核心过滤模块) ---
+    # --- Feasibility Check ---
     logging.info(">>> Running Pre-flight Checks...")
     feasibility_checker = FeasibilityFilter(env, full_config)
-    is_feasible = feasibility_checker.check()
-
-    if not is_feasible:
+    if not feasibility_checker.check():
         logging.error("⛔ ABORTING: The task is physically impossible with current settings!")
-        logging.error("Please increase 'max_steps' or 'agent_speed', or reduce 'map_size'.")
-        sys.exit(1)  # 强制退出，节省时间
-
+        sys.exit(1)
     logging.info(">>> Checks passed. Proceeding to agent initialization.")
-    # --------------------------------------------
+    # -------------------------
 
     # 4. 初始化智能体
     algo_config['params']['obs_dim'] = env.observation_space.shape[0]
     algo_config['params']['action_dim'] = env.action_space.n
     algo_config['params']['num_agents'] = env_config['params']['num_agents']
-
-    if 'num_targets' in env_config['params']:
-        algo_config['params']['num_targets'] = env_config['params']['num_targets']
 
     agent_name = algo_config['agent_name']
     agent = None
@@ -94,7 +87,9 @@ def main(args: argparse.Namespace) -> None:
     if agent_name == "IQL":
         agent = IQL_Agent(algo_config['params'], algo_config['model'])
     elif agent_name == "QMIX":
-        agent = QMIX_Agent(algo_config['params'], algo_config['model'])
+        agent = QMIX_Agent(algo_config['params'], algo_config['model']) # Baseline
+    elif agent_name == "Stable-QMIX":
+        agent = StableQMIX_Agent(algo_config['params'], algo_config['model']) # Baseline + Module A
     elif agent_name == "MADDPG":
         agent = MADDPG_Agent(algo_config['params'], algo_config['model'])
     elif agent_name == "HA_SAC":
@@ -115,3 +110,4 @@ if __name__ == '__main__':
                         help="Path to the all-in-one YAML configuration file.")
     cli_args = parser.parse_args()
     main(cli_args)
+# END OF FILE: main.py

@@ -1,7 +1,6 @@
 # FILE: agents/qmix.py
-# [Final Stability Fix]
-# 1. 使用 Huber Loss (F.smooth_l1_loss) 替代 MSE Loss，从损失函数层面遏制梯度爆炸。
-# 2. 保持梯度裁剪。
+# [Restored Baseline Agent]
+# 使用 Huber Loss (Smooth L1) 和 Gradient Clipping (5.0)。
 
 import random
 import numpy as np
@@ -34,6 +33,7 @@ class QMIX_Agent:
         self.epsilon_decay = (self.epsilon - self.epsilon_min) / self.epsilon_decay_steps
 
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        print(f"---------> [System] Running on DEVICE: {self.device} <---------")
 
         hidden_dim = model_params['agent_network']['hidden_dim']
         mix_hidden_dim = model_params['mixing_network']['hidden_dim']
@@ -128,7 +128,6 @@ class QMIX_Agent:
         with torch.no_grad():
             q_targets_all = self.target_agent_net(next_obs)
 
-            # Masking
             self_feats_dim = 6
             id_feats_dim = self.num_agents
             teammate_feats_dim = (self.num_agents - 1) * 3
@@ -154,17 +153,20 @@ class QMIX_Agent:
             q_total_target = self.target_mixer(q_targets, next_state)
             td_target = rewards + self.gamma * (1 - dones) * q_total_target
 
-        # [CRITICAL FIX] 使用 Smooth L1 Loss (Huber Loss)
-        # 当 diff < 1 时，它是 0.5 * diff^2 (MSE)
-        # 当 diff > 1 时，它是 abs(diff) - 0.5 (L1)
-        # 这能有效防止巨大 TD Error 导致的梯度爆炸
         loss = F.smooth_l1_loss(q_total_eval, td_target)
 
         self.optimizer.zero_grad()
         loss.backward()
 
-        total_norm = torch.nn.utils.clip_grad_norm_(self.params, 5.0)  # 稍微放宽一点到 5.0
+        # 计算梯度范数监控
+        total_norm = 0.0
+        for p in self.params:
+            if p.grad is not None:
+                param_norm = p.grad.data.norm(2)
+                total_norm += param_norm.item() ** 2
+        total_norm = total_norm ** 0.5
 
+        torch.nn.utils.clip_grad_norm_(self.params, 5.0)  # 保持 Baseline 时的 5.0
         self.optimizer.step()
 
         if self.use_soft_update:
@@ -178,7 +180,7 @@ class QMIX_Agent:
         return {
             "loss": loss.item(),
             "mean_q": q_total_eval.mean().item(),
-            "grad_norm": total_norm.item()
+            "grad_norm": total_norm
         }
 
     def save_model(self, path: str):

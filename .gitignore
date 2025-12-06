@@ -28,8 +28,6 @@ MANIFEST
 # Virtual Environment
 .venv/
 venv/
-ENV/
-env/
 
 # IDEs
 .vscode/
