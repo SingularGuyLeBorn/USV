@@ -1,10 +1,7 @@
 # FILE: trainer.py
 # -*- coding: utf-8 -*-
 """
-通用训练器类 - 梯度监控版
-[Visual Upgrade]:
-1. 增加 [G_Norm] (Gradient Norm) 监控。
-   如果 G_Norm 长期为 0，说明梯度消失；如果极大，说明梯度爆炸。
+通用训练器类 - 支持 Episode 级缓冲与 Balanced Sampling
 """
 import os
 import logging
@@ -26,7 +23,6 @@ logging.basicConfig(
 
 
 def set_seed(seed: int):
-    """固定全局随机种子"""
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -40,7 +36,6 @@ class Trainer:
         self.agent = agent
         self.cfg = config['training']
 
-        # 1. Initialization
         self.seed = self.cfg.get('seed', 42)
         set_seed(self.seed)
 
@@ -48,8 +43,7 @@ class Trainer:
         self.start_training_steps = self.cfg.get('start_training_steps', 5000)
 
         self.eval_interval = self.cfg.get('eval_interval', 20000)
-        self.eval_episodes = self.cfg.get('eval_episodes', 32)
-        # 固定评估种子
+        self.eval_episodes = self.cfg.get('eval_episodes', 20)
         self.eval_seeds = [self.seed + 10000 + i for i in range(self.eval_episodes)]
 
         self.model_dir = os.path.join("results", "models")
@@ -59,7 +53,6 @@ class Trainer:
         self.episode_num = 0
 
     def _get_model_stats(self):
-        """计算模型权重的L2范数"""
         total_norm = 0.0
         for p in self.agent.params:
             param_norm = p.data.norm(2)
@@ -71,25 +64,14 @@ class Trainer:
         for k in range(num_targets + 1):
             count = kill_counts.get(k, 0)
             percent = (count / total_eps) * 100
-
             bar_len = int(percent / 4)
             bar = "█" * bar_len + "░" * (25 - bar_len)
-
             marker = "🏆" if k == num_targets and count > 0 else "  "
-            if k == num_targets:
-                label = f"ALL({k})"
-            elif k == 0:
-                label = "ZERO  "
-            else:
-                label = f"Kill {k}"
-
-            print(f"  {marker} {label} : {bar} {count:03d} ({percent:5.1f}%)")
+            print(f"  {marker} Kill {k} : {bar} {count:03d} ({percent:5.1f}%)")
 
     def run(self):
         logging.info("=" * 60)
-        logging.info(f"🚀 MISSION START | Seed: {self.seed} | Algo: {self.cfg.get('agent_name', 'QMIX')}")
-        logging.info(f"🎯 Total Steps: {self.total_timesteps:,} | Warmup: {self.start_training_steps:,}")
-        logging.info(f"🧪 Eval Episodes: {self.eval_episodes} (Fixed Seeds)")
+        logging.info(f"🚀 MISSION START | Algo: {self.cfg.get('agent_name', 'QMIX')}")
         logging.info("=" * 60)
 
         obs, _ = self.env.reset(seed=self.seed)
@@ -98,26 +80,25 @@ class Trainer:
 
         recent_rewards = []
         recent_success = []
-
-        # 记录最近一次的梯度范数
         last_grad_norm = 0.0
+
+        # [NEW] Episode Buffer
+        episode_buffer = []
 
         while self.global_step < self.total_timesteps:
 
-            # --- 1. Action ---
             if self.global_step < self.start_training_steps:
                 actions = np.random.randint(0, self.agent.action_dim, size=self.agent.num_agents)
             else:
                 actions = self.agent.select_actions(obs, training=True)
 
-            # --- 2. Step ---
             next_obs, rewards, dones, truncated, info = self.env.step(actions)
             done_bool = np.any(dones) or truncated
 
-            # --- 3. Buffer ---
-            self.agent.replay_buffer.push(obs, actions, rewards, next_obs, dones)
+            # [NEW] 暂存这一步的数据
+            episode_buffer.append((obs, actions, rewards, next_obs, dones))
 
-            # --- 4. Learn ---
+            # Learn (Step-based update)
             train_metrics = {}
             if self.global_step >= self.start_training_steps:
                 train_metrics = self.agent.learn()
@@ -128,45 +109,51 @@ class Trainer:
             episode_step += 1
             self.global_step += 1
 
-            # --- 5. Log ---
             if done_bool:
                 self.episode_num += 1
+                is_success = float(info.get('is_success', False))
+
+                # [NEW] Episode 结束，将暂存的数据根据胜负存入不同的 Buffer
+                # 如果是 BalancedBuffer，它需要 is_success 标志
+                # 如果是普通 Buffer，它忽略这个标志
+                if hasattr(self.agent.replay_buffer, 'push_batch'):
+                    # 针对支持批量插入的 Buffer
+                    pass
+                else:
+                    # 逐条插入
+                    for transition in episode_buffer:
+                        # 兼容性处理：检查 push 方法的签名
+                        # 如果是 BalancedBuffer，它接受 6 个参数
+                        try:
+                            self.agent.replay_buffer.push(*transition, is_success_episode=bool(is_success))
+                        except TypeError:
+                            # 旧的 Buffer 只有 5 个参数
+                            self.agent.replay_buffer.push(*transition)
+
+                episode_buffer = []  # 清空暂存区
+
+                # Logging & Reset
                 recent_rewards.append(episode_reward)
                 if len(recent_rewards) > 100: recent_rewards.pop(0)
-
-                is_success = float(info.get('is_success', False))
                 recent_success.append(is_success)
                 if len(recent_success) > 100: recent_success.pop(0)
 
                 current_epsilon = getattr(self.agent, 'epsilon', 0.0)
 
-                # SwanLab
-                logs = {
+                swanlab.log({
                     "Reward/Episode_Reward": episode_reward,
                     "Reward/Smoothed_Reward": np.mean(recent_rewards),
                     "Training/Epsilon": current_epsilon,
                     "Training/Success_Rate": np.mean(recent_success),
-                    "Training/Episode_Length": episode_step,
-                    "Debug/Model_Weight_Norm": self._get_model_stats(),
-                    "Debug/Grad_Norm": last_grad_norm  # 记录梯度
-                }
-                if train_metrics:
-                    logs.update({
-                        "Debug/Loss": train_metrics.get('loss', 0),
-                        "Debug/Mean_Q": train_metrics.get('mean_q', 0)
-                    })
-                swanlab.log(logs, step=self.global_step)
+                    "Debug/Grad_Norm": last_grad_norm
+                }, step=self.global_step)
 
                 if self.episode_num % 20 == 0:
                     phase = "WARMUP" if self.global_step < self.start_training_steps else "TRAIN"
                     weight_norm = self._get_model_stats()
-
                     logging.info(
                         f"[{phase:^6}] Ep {self.episode_num:05d} | Step {self.global_step / 1000:6.1f}k | "
-                        f"Eps: {current_epsilon:.4f} | "
-                        f"W_Norm: {weight_norm:.2f} | "
-                        f"G_Norm: {last_grad_norm:.4f} | "  # 关注这个！
-                        f"Rew: {np.mean(recent_rewards):6.2f} | "
+                        f"Eps: {current_epsilon:.4f} | W_Norm: {weight_norm:.2f} | "
                         f"Succ: {np.mean(recent_success) * 100:4.1f}%"
                     )
 
@@ -174,7 +161,6 @@ class Trainer:
                 episode_reward = 0
                 episode_step = 0
 
-            # --- 6. Evaluate ---
             if self.global_step % self.eval_interval == 0:
                 self.evaluate()
                 if self.global_step > self.start_training_steps:

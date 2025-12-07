@@ -1,7 +1,7 @@
 # FILE: main.py
 # -*- coding: utf-8 -*-
 """
-主程序入口 - 支持 Stable-QMIX (Module A)
+主程序入口 - 支持所有 Agent 变体
 """
 import argparse
 import logging
@@ -18,7 +18,8 @@ from utils.feasibility_filter import FeasibilityFilter
 # 引入所有算法 Agent
 from agents.iql import IQL_Agent
 from agents.qmix import QMIX_Agent
-from agents.stable_qmix import StableQMIX_Agent # [NEW] Module A
+from agents.stable_qmix import StableQMIX_Agent
+from agents.stable_qmix_balanced import StableQMIX_Balanced_Agent # [NEW]
 from agents.maddpg import MADDPG_Agent
 from agents.hasac import HA_SAC_Agent
 
@@ -89,7 +90,9 @@ def main(args: argparse.Namespace) -> None:
     elif agent_name == "QMIX":
         agent = QMIX_Agent(algo_config['params'], algo_config['model']) # Baseline
     elif agent_name == "Stable-QMIX":
-        agent = StableQMIX_Agent(algo_config['params'], algo_config['model']) # Baseline + Module A
+        agent = StableQMIX_Agent(algo_config['params'], algo_config['model']) # Module A
+    elif agent_name == "Stable-QMIX-Balanced":
+        agent = StableQMIX_Balanced_Agent(algo_config['params'], algo_config['model']) # Module A + B (Balanced)
     elif agent_name == "MADDPG":
         agent = MADDPG_Agent(algo_config['params'], algo_config['model'])
     elif agent_name == "HA_SAC":

@@ -1,12 +1,14 @@
 # FILE: configs/env_config.yaml
-# [Restored Baseline Version]
-# 这是产生 Step 0-400k 高胜率曲线的配置。
-# 特征: 小学习率, 长探索, 归一化奖励。
+# [Module A+B Ready: Balanced Replay]
+# Agent Name Options:
+#   "QMIX" (Baseline)
+#   "Stable-QMIX" (A: Tanh+ResNet)
+#   "Stable-QMIX-Balanced" (A+B: Balanced Sampling)
 
 # -------------------
 # --- AGENT CONFIG --
 # -------------------
-agent_name: "Stable-QMIX"
+agent_name: "Stable-QMIX-Balanced" # [SWITCH HERE]
 
 training:
   seed: 42
@@ -26,9 +28,10 @@ params:
 
   gamma: 0.99
 
-  # 保持低学习率，这是稳定的关键
+  # LR: 小网络+稳定架构，可以用标准 LR
   lr: 0.0001
 
+  # Exploration
   epsilon_start: 1.0
   epsilon_end: 0.05
   epsilon_decay_steps: 500000
@@ -42,10 +45,10 @@ params:
 
 model:
   agent_network:
-    hidden_dim: 128
-  mixing_network:
     hidden_dim: 64
-    embed_dim: 64
+  mixing_network:
+    hidden_dim: 32
+    embed_dim: 32
 
 # -------------------
 # ---- ENV CONFIG ---
@@ -70,8 +73,7 @@ env_params:
   target_resistance: [25.0, 35.0]
 
 reward:
-  # [Baseline Reward Setting]
-  # 数值范围控制在 [-0.5, 5.0] 左右
+  # Scaled Down Rewards
   pbrs_scale: 0.0
   lock_on_bonus: 0.01
   damage_scale: 0.05
